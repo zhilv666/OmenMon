@@ -54,6 +54,7 @@ internal static class FanOffTests {
             Run("takeover requires fresh release and strict target writes", TakeoverFailures);
             Run("automatic recovery still required after a real stop", AutomaticRecoveryFailures);
             Run("curve takeover rejects failed first writes and stops failed starts", CurveTakeoverFailures);
+            Run("adapter power policy gating and gpu cache sync", PowerPolicyAndGpuCache);
             Console.WriteLine("PASS: " + _passed + " test groups (fake hardware only)");
             return 0;
         } catch(Exception ex) {
@@ -986,11 +987,180 @@ internal static class FanOffTests {
             new ReturnMessage(new BiosException("Simulated BIOS error"), (IMethodCallMessage) message);
     }
 
+    private static void PowerPolicyAndGpuCache() {
+        byte[] MakeSysBytes(ushort watts, byte policy, byte support) {
+            byte[] data = new byte[128];
+            data[0] = (byte) (watts & 0xFF);
+            data[1] = (byte) ((watts >> 8) & 0xFF);
+            data[3] = policy;
+            data[4] = support;
+            return data;
+        }
+
+        var sys150 = new BiosData.SystemData(MakeSysBytes(150, 0, 0));
+        Assert(sys150.AdapterPowerRating == 150 && !sys150.IsBiosPerformanceModeSupported
+            && !sys150.IsTgpPpabSupported && !sys150.IsSwFanControlSupported,
+            "150W V0 system data rejects performance mode, cTGP/PPAB, and SW curve");
+
+        var sys200 = new BiosData.SystemData(MakeSysBytes(200, 1, 1));
+        Assert(sys200.IsBiosPerformanceModeSupported && !sys200.IsTgpPpabSupported
+            && sys200.IsSwFanControlSupported && sys200.IsBiosPerformanceControlSupported,
+            "200W V1 system data allows performance mode and SW curve but not PPAB");
+
+        var sys280 = new BiosData.SystemData(MakeSysBytes(280, 1, 1));
+        Assert(sys280.IsBiosPerformanceModeSupported && sys280.IsTgpPpabSupported,
+            "280W system data allows both performance mode and cTGP/PPAB");
+
+        var adapterOk = new BiosData.AdapterInfo(new byte[] { (byte) BiosData.AdapterStatus.MeetsRequirement, 0x80, 20, 0xFF });
+        var p150 = BiosData.PowerPolicy.Evaluate(sys150, adapterOk);
+        Assert(!p150.IsPerformanceModeAllowed && !p150.IsGpuPowerControlAllowed && p150.EffectivePowerRating == 150,
+            "150W adapter gates Performance and GPU power");
+        Assert(p150.ResolveFanMode(BiosData.FanMode.Performance) == BiosData.FanMode.Default,
+            "150W policy downgrades Performance to Default");
+        Assert(p150.ResolveFanMode(BiosData.FanMode.LegacyPerformance) == BiosData.FanMode.LegacyDefault,
+            "150W policy downgrades LegacyPerformance to LegacyDefault");
+
+        var p200 = BiosData.PowerPolicy.Evaluate(sys200, adapterOk);
+        Assert(p200.IsPerformanceModeAllowed && !p200.IsGpuPowerControlAllowed,
+            "200W policy permits Performance but still skips cTGP/PPAB");
+
+        var p280 = BiosData.PowerPolicy.Evaluate(sys280, adapterOk);
+        Assert(p280.IsPerformanceModeAllowed && p280.IsGpuPowerControlAllowed,
+            "280W healthy adapter permits both");
+
+        var adapter100W = new BiosData.AdapterInfo(new byte[] { (byte) BiosData.AdapterStatus.BelowRequirement, 0, 20, 20 });
+        var p280Underwatt = BiosData.PowerPolicy.Evaluate(sys280, adapter100W);
+        Assert(!p280Underwatt.IsPerformanceModeAllowed && !p280Underwatt.IsGpuPowerControlAllowed,
+            "Live under-wattage adapter overrides 280W design rating");
+
+        // Verify Settings.SetGpuPower keeps GpuPower cache synchronized via fake IBiosCtl
+        var oldBios = Hw.Bios;
+        try {
+            var fakeBios = new PolicyBiosState { System = sys150, Adapter = adapterOk };
+            Hw.Bios = (IBiosCtl) new PolicyBiosProxy(fakeBios).GetTransparentProxy();
+            var settings = new PolicySettings(fakeBios);
+            Assert(settings.GetGpuCustomTgp() == BiosData.GpuCustomTgp.Off && fakeBios.GetGpuCalls == 1,
+                "Initial GetGpuPower queries BIOS once");
+            settings.SetGpuPower(new BiosData.GpuPowerData(BiosData.GpuPowerLevel.Maximum));
+            Assert(settings.GetGpuCustomTgp() == BiosData.GpuCustomTgp.On
+                && settings.GetGpuPpab() == BiosData.GpuPpab.On
+                && fakeBios.GetGpuCalls == 1,
+                "SetGpuPower refreshes cached GpuPower immediately without stale reads");
+
+            // 150W FanProgram must downgrade Performance -> Default, skip 0x22, and not repeat SetMode on ticks
+            const string prog150 = "Policy150Test";
+            Config.LocaleInit();
+            Config.FanProgram[prog150] = new FanProgramData(prog150, BiosData.FanMode.Performance,
+                BiosData.GpuPowerLevel.Maximum, new SortedDictionary<byte, byte[]> { [0] = new byte[] { 20, 20 } });
+            bool oldCheckFirst = Config.FanProgramModeCheckFirst;
+            Config.FanProgramModeCheckFirst = false;
+            try {
+                fakeBios.SetGpuCalls = 0;
+                var fans150 = new FakeFans();
+                var platform150 = CreateFakePlatform(fans150, settings);
+                var engine150 = new FanProgram(platform150, (sev, msg) => { });
+                Assert(engine150.Run(prog150), "150W curve starts cleanly");
+                Assert(fakeBios.SetGpuCalls == 0, "150W machine must never invoke SetGpuPower (0x22)");
+                Assert(fans150.Calls.Count(c => c == "Mode:Default") == 1 && !fans150.Calls.Contains("Mode:Performance"),
+                    "150W curve downgrades Performance to Default once on start");
+                fans150.Calls.Clear();
+                engine150.Update();
+                engine150.Update();
+                Assert(!fans150.Calls.Any(c => c.StartsWith("Mode:")),
+                    "Subsequent 15s ticks must not spam SetFanMode when unchanged");
+                Assert(fakeBios.SetGpuCalls == 0, "Ticks never invoke SetGpuPower on 150W");
+                engine150.Terminate();
+                Assert(fakeBios.SetGpuCalls == 0, "Terminate never invokes SetGpuPower when unmanaged");
+
+                // 280W FanProgram enables GpuPower once on Run, caches it across ticks, restores on Terminate
+                fakeBios.System = sys280;
+                fakeBios.SetGpuCalls = 0;
+                fakeBios.LastGpuWritten = new BiosData.GpuPowerData(BiosData.GpuPowerLevel.Minimum);
+                var settings280 = new PolicySettings(fakeBios);
+                var fans280 = new FakeFans();
+                var platform280 = CreateFakePlatform(fans280, settings280);
+                var engine280 = new FanProgram(platform280, (sev, msg) => { });
+                Assert(engine280.Run(prog150), "280W curve starts cleanly");
+                Assert(fakeBios.SetGpuCalls == 2, "280W initial SetGpuPower writes twice via Hw.BiosSetStruct");
+                engine280.Update();
+                engine280.Update();
+                Assert(fakeBios.SetGpuCalls == 2, "Subsequent ticks hit synced cache and stop repeating 0x22");
+                engine280.Terminate();
+                Assert(fakeBios.SetGpuCalls == 4 && fakeBios.LastGpuWritten.Ppab == BiosData.GpuPpab.Off,
+                    "Terminate restores original Minimum GpuPower once");
+            } finally {
+                Config.FanProgramModeCheckFirst = oldCheckFirst;
+                Config.FanProgram.Remove(prog150);
+            }
+        } finally {
+            Hw.Bios = oldBios;
+        }
+    }
+
+    private static Platform CreateFakePlatform(IFanArray fans, ISettings settings) {
+        var cpu = new Component { Value = 45 };
+        var gpu = new Component { Value = 43 };
+        cpu.SetName(Config.GuiTempSensorCpuDefault);
+        gpu.SetName(Config.GuiTempSensorGpuDefault);
+        var platform = (Platform) FormatterServices.GetUninitializedObject(typeof(Platform));
+        typeof(Platform).GetProperty("Fans").GetSetMethod(true).Invoke(platform, new object[] { fans });
+        typeof(Platform).GetProperty("System").GetSetMethod(true).Invoke(platform, new object[] { settings });
+        typeof(Platform).GetProperty("Temperature").GetSetMethod(true).Invoke(platform, new object[] { new IPlatformReadComponent[] { cpu, gpu } });
+        typeof(Platform).GetProperty("TemperatureName").GetSetMethod(true).Invoke(platform, new object[] { new[] { Config.GuiTempSensorCpuDefault, Config.GuiTempSensorGpuDefault } });
+        typeof(Platform).GetProperty("TemperatureUse").GetSetMethod(true).Invoke(platform, new object[] { new[] { true, true } });
+        return platform;
+    }
+
+    private sealed class PolicyBiosState {
+        public BiosData.SystemData System;
+        public BiosData.AdapterInfo Adapter;
+        public BiosData.GpuPowerData LastGpuWritten = new BiosData.GpuPowerData(BiosData.GpuPowerLevel.Minimum);
+        public int GetGpuCalls;
+        public int SetGpuCalls;
+    }
+
+    private sealed class PolicyBiosProxy : RealProxy {
+        private readonly PolicyBiosState _state;
+        public PolicyBiosProxy(PolicyBiosState state) : base(typeof(IBiosCtl)) { _state = state; }
+        public override IMessage Invoke(IMessage message) {
+            var call = (IMethodCallMessage) message;
+            switch(call.MethodName) {
+                case "GetGpuPower":
+                    _state.GetGpuCalls++;
+                    return new ReturnMessage(_state.LastGpuWritten, null, 0, call.LogicalCallContext, call);
+                case "SetGpuPower":
+                    _state.SetGpuCalls++;
+                    _state.LastGpuWritten = (BiosData.GpuPowerData) call.Args[0];
+                    return new ReturnMessage(null, null, 0, call.LogicalCallContext, call);
+                case "GetSystem":
+                    return new ReturnMessage(_state.System, null, 0, call.LogicalCallContext, call);
+                case "GetAdapterInfo":
+                    return new ReturnMessage(_state.Adapter, null, 0, call.LogicalCallContext, call);
+                case "GetAdapter":
+                    return new ReturnMessage(_state.Adapter.Status, null, 0, call.LogicalCallContext, call);
+                default:
+                    return new ReturnMessage(new InvalidOperationException("Unexpected policy BIOS call: " + call.MethodName), call);
+            }
+        }
+    }
+
+    // Minimal ISettings using real Settings cache logic without touching WMI BaseBoard
+    private sealed class PolicySettings : Settings {
+        public PolicySettings(PolicyBiosState state) : base(new Dictionary<string, string> {
+            [WMI_BASEBOARD_MANUFACTURER] = "HP",
+            [WMI_BASEBOARD_PRODUCT] = "8A13",
+            [WMI_BASEBOARD_SERIAL] = "0000",
+            [WMI_BASEBOARD_VERSION] = "1.0"
+        }) { }
+    }
+
     // Fake the platform settings used by the real curve engine, never WMI.
     private sealed class SettingsProxy : RealProxy {
         public SettingsProxy() : base(typeof(ISettings)) { }
         public override IMessage Invoke(IMessage message) {
             var call = (IMethodCallMessage) message;
+            if(call.MethodName == "GetPowerPolicy")
+                return new ReturnMessage(BiosData.PowerPolicy.Unconstrained, null, 0, call.LogicalCallContext, call);
             if(call.MethodName != "GetGpuPower" && call.MethodName != "SetGpuPower"
                 && call.MethodName != "GetGpuCustomTgp" && call.MethodName != "GetGpuPpab")
                 return new ReturnMessage(new InvalidOperationException("Unexpected fake settings call: " + call.MethodName), call);

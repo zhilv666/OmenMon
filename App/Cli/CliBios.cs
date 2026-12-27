@@ -179,7 +179,16 @@ namespace OmenMon.AppCli {
 
             // Detailed analysis	    
             PrintBiosResult(false, Config.Locale.Get(Config.L_CLI_BIOS + "SystemStatusFlags"),
-                (ushort) data.StatusFlags, data.StatusFlags.ToString(), 16);
+                (ushort) data.StatusFlags, $"{data.AdapterPowerRating} {Config.Locale.Get(Config.L_UNIT + "Power")} [{data.StatusFlags}]", 16);
+
+            PrintBiosResult(false, Config.Locale.Get(Config.L_CLI_BIOS + "SystemBiosPerfSupport"),
+                data.IsBiosPerformanceModeSupported);
+
+            PrintBiosResult(false, Config.Locale.Get(Config.L_CLI_BIOS + "SystemTgpPpabSupport"),
+                data.IsTgpPpabSupported);
+
+            PrintBiosResult(false, Config.Locale.Get(Config.L_CLI_BIOS + "SystemSwFanSupport"),
+                data.IsSwFanControlSupported);
 
             PrintBiosResult(false, Config.Locale.Get(Config.L_CLI_BIOS + "SystemUnknown2"),
                 data.Unknown2, Config.Locale.Get(Config.L_CLI_BIOS + "SystemUnknown2Note"));

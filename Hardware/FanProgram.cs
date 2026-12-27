@@ -68,6 +68,9 @@ namespace OmenMon.Hardware.Platform {
         // Last fan mode and GPU power data before the program started
         private BiosData.FanMode LastFanMode;
         private BiosData.GpuPowerData LastGpuPowerData;
+        private Nullable<BiosData.FanMode> AppliedFanMode;
+        private bool GpuPowerManaged;
+        private BiosData.PowerPolicy CurrentPolicy;
 
         // Level list for the current program
         // to facilitate threshold look-ups
@@ -96,6 +99,9 @@ namespace OmenMon.Hardware.Platform {
             this.IsSuspended = false;
             this.LastFanMode = BiosData.FanMode.Default;
             this.LastGpuPowerData = default(BiosData.GpuPowerData);
+            this.AppliedFanMode = null;
+            this.GpuPowerManaged = false;
+            this.CurrentPolicy = BiosData.PowerPolicy.Unconstrained;
             this.LastLevel = 0;
             this.Levels = new List<byte>();
             this.Name = "";
@@ -123,6 +129,7 @@ namespace OmenMon.Hardware.Platform {
 
             // Set the state flag
             this.IsSuspended = false;
+            this.AppliedFanMode = null;
 
             // Update the program
             Update();
@@ -167,11 +174,31 @@ namespace OmenMon.Hardware.Platform {
             // Set the state flag
             this.IsEnabled = true;
 
+            // Refresh hardware power/adapter gating policy before applying writes
+            this.CurrentPolicy = Platform.System.GetPowerPolicy(true);
+            this.AppliedFanMode = null;
+            this.GpuPowerManaged = false;
+
             // Save the last fan mode
             this.LastFanMode = Platform.Fans.GetMode();
 
-            // Save the last GPU power state
-            this.LastGpuPowerData = Platform.System.GetGpuPower();
+            // Only read/manage GPU cTGP/PPAB on platforms whose adapter supports it
+            if(this.CurrentPolicy.IsGpuPowerControlAllowed) {
+                this.LastGpuPowerData = Platform.System.GetGpuPower();
+                this.GpuPowerManaged = true;
+            }
+
+            if(!this.CurrentPolicy.IsPerformanceModeAllowed
+                && Config.FanProgram[this.Name].FanMode != this.CurrentPolicy.ResolveFanMode(Config.FanProgram[this.Name].FanMode)) {
+                Status(Severity.Important,
+                    $"适配器功率不足 200W ({this.CurrentPolicy.EffectivePowerRating}W)，性能模式已降级为 Default");
+            }
+            if(!this.CurrentPolicy.IsGpuPowerControlAllowed
+                && (this.GpuPowerData.CustomTgp != BiosData.GpuCustomTgp.Off
+                    || this.GpuPowerData.Ppab != BiosData.GpuPpab.Off)) {
+                Status(Severity.Important,
+                    $"适配器功率不足 280W ({this.CurrentPolicy.EffectivePowerRating}W)，已跳过 cTGP/PPAB 写入");
+            }
 
             // Update the program; safety takeovers require a strict first write.
             Update(strict);
@@ -281,10 +308,9 @@ namespace OmenMon.Hardware.Platform {
                 SetFanLevel(fans);
             }
 
-            // Perform other updates, only if necessary
-            // or, in case of the fan mode, configured to do so
-            // without checking, so as to reduce the EC burden
-            UpdateFanMode(!Config.FanProgramModeCheckFirst);
+            // Perform other updates only when target state changes (avoid spamming
+            // 0x1A/0x22 every tick), while obeying hardware power gating rules
+            UpdateFanMode();
             UpdateGpuPower();
 
             // Fan-mode setting resets the countdown,
@@ -355,6 +381,8 @@ namespace OmenMon.Hardware.Platform {
 
             // Clear the last fan mode
             this.LastFanMode = BiosData.FanMode.Default;
+            this.AppliedFanMode = null;
+            this.GpuPowerManaged = false;
 
             // Note: do not clear the last program name since leaving it
             // is harmless, and also can be used to show a more meaningful
@@ -437,16 +465,22 @@ namespace OmenMon.Hardware.Platform {
             bool forceUpdate = false,
             BiosData.FanMode? mode = null) {
 
-            // Set the default mode if empty
-            if(mode == null)
-                mode = Config.FanProgram[this.Name].FanMode;
+            // Re-evaluate power policy so AC/battery or adapter changes take effect
+            this.CurrentPolicy = Platform.System.GetPowerPolicy();
 
-            // Skip if the settings are the same already, unless forced not to
-            if(forceUpdate
-                || this.Platform.Fans.GetMode() != mode)
+            // Set the default mode if empty and clamp unsupported Performance mode
+            BiosData.FanMode targetMode = this.CurrentPolicy.ResolveFanMode(
+                mode ?? Config.FanProgram[this.Name].FanMode);
 
-                // Set the fan mode
-                this.Platform.Fans.SetMode((BiosData.FanMode) mode);
+            bool needsUpdate = forceUpdate
+                || (Config.FanProgramModeCheckFirst
+                    ? this.Platform.Fans.GetMode() != targetMode
+                    : (!this.AppliedFanMode.HasValue || this.AppliedFanMode.Value != targetMode));
+
+            if(needsUpdate) {
+                this.Platform.Fans.SetMode(targetMode);
+                this.AppliedFanMode = targetMode;
+            }
 
         }
 
@@ -455,17 +489,24 @@ namespace OmenMon.Hardware.Platform {
             bool forceUpdate = false,
             BiosData.GpuPowerData? power = null) {
 
-            // Set the default GPU power data if empty
-            if(power == null)
-                power = this.GpuPowerData;
+            // Never touch cTGP/PPAB when the system/adapter policy forbids it,
+            // or when restoring a curve that never touched GPU power.
+            if(power.HasValue && !this.GpuPowerManaged)
+                return;
 
-            // Skip if the settings are the same already, unless forced not to
+            this.CurrentPolicy = Platform.System.GetPowerPolicy();
+            if(!this.CurrentPolicy.IsGpuPowerControlAllowed)
+                return;
+
+            BiosData.GpuPowerData target = power ?? this.GpuPowerData;
+
+            // Compare against the actual target (not always this.GpuPowerData).
             if(forceUpdate
-                || this.Platform.System.GetGpuCustomTgp() != this.GpuPowerData.CustomTgp
-                || this.Platform.System.GetGpuPpab() != this.GpuPowerData.Ppab)
+                || this.Platform.System.GetGpuCustomTgp() != target.CustomTgp
+                || this.Platform.System.GetGpuPpab() != target.Ppab)
 
                 // Set the GPU power
-                this.Platform.System.SetGpuPower((BiosData.GpuPowerData) power);
+                this.Platform.System.SetGpuPower(target);
 
         }
 

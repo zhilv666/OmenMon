@@ -551,7 +551,8 @@ namespace OmenMon.AppWpf {
             } else {
                 Platform.Fans.SetLevels(levels);
             }
-            Platform.Fans.SetMode(Platform.Fans.GetMode());
+            BiosData.FanMode safeMode = Platform.System.GetPowerPolicy().ResolveFanMode(Platform.Fans.GetMode());
+            Platform.Fans.SetMode(safeMode);
             Platform.Fans.SetCountdown(Config.FanCountdownExtendInterval);
         }
 

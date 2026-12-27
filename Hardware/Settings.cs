@@ -23,6 +23,8 @@ namespace OmenMon.Hardware.Platform {
 
         // BIOS queries
         public BiosData.AdapterStatus GetAdapterStatus();  // Smart AC adapter status
+        public BiosData.AdapterInfo GetAdapterInfo();      // Smart AC adapter details & rating
+        public BiosData.PowerPolicy GetPowerPolicy(bool refreshAdapter = false);
         public string GetBornDate();                       // "Born-on" date
         public byte GetDefaultCpuPowerLimit4();            // CPU Power Limit 4 default value
         public BiosData.SystemData GetSystemData();        // System information from the BIOS
@@ -76,14 +78,20 @@ namespace OmenMon.Hardware.Platform {
         private Nullable<bool> KbdColorSupport;
 
         // BIOS raw information
+        private Nullable<BiosData.AdapterInfo> AdapterInfoCache;
+        private Nullable<bool> LastPowerLineOnline;
         private string BornDate;
         public Nullable<BiosData.GpuMode> GpuMode { get; private set; }
         public Nullable<BiosData.GpuPowerData> GpuPower { get; private set; }
         public Nullable<BiosData.KbdType> KbdType { get; private set; }
         public Nullable<BiosData.SystemData> SystemData { get; private set; }
 
-        // Constructs a system information instance
-        public Settings() {
+        // Constructs a system information instance using WMI baseboard discovery
+        public Settings() : this(QueryBaseBoard()) {
+        }
+
+        // Allows tests to exercise real Settings caching without querying live WMI
+        protected Settings(Dictionary<string, string> baseBoard) {
 
             // Set cached data to initial values
             this.BornDate = "";
@@ -91,11 +99,9 @@ namespace OmenMon.Hardware.Platform {
             this.GpuPower = null;
             this.SystemData = null;
 
-            // Create an instance to query WMI for information
-            using WmiInfo wmiInfo = new WmiInfo();
-
-            // Obtain baseboard information
-            this.BaseBoard = wmiInfo.GetBaseBoard();
+            this.BaseBoard = baseBoard != null
+                ? new Dictionary<string, string>(baseBoard)
+                : new Dictionary<string, string>();
 
             // Handle the case of empty baseboard data
             if(!this.BaseBoard.ContainsKey(WMI_BASEBOARD_MANUFACTURER))
@@ -109,6 +115,11 @@ namespace OmenMon.Hardware.Platform {
 
         }
 
+        private static Dictionary<string, string> QueryBaseBoard() {
+            using WmiInfo wmiInfo = new WmiInfo();
+            return wmiInfo.GetBaseBoard();
+        }
+
         // Checks if the system is running with full power
         // (AC power check now, can extend to smart AC adapter status)
         public bool IsFullPower() {
@@ -118,6 +129,24 @@ namespace OmenMon.Hardware.Platform {
         // Retrieves the smart AC adapter status
         public BiosData.AdapterStatus GetAdapterStatus() {
             return Hw.BiosGet<BiosData.AdapterStatus>(Hw.Bios.GetAdapter);
+        }
+
+        // Retrieves the smart AC adapter status and power rating details
+        public BiosData.AdapterInfo GetAdapterInfo() {
+            BiosData.AdapterInfo info = Hw.BiosGetStruct<BiosData.AdapterInfo>(Hw.Bios.GetAdapterInfo);
+            this.AdapterInfoCache = info;
+            this.LastPowerLineOnline = IsFullPower();
+            return info;
+        }
+
+        // Evaluates adapter wattage and thermal capability limits from BIOS data
+        public BiosData.PowerPolicy GetPowerPolicy(bool refreshAdapter = false) {
+            bool online = IsFullPower();
+            if(refreshAdapter || !this.AdapterInfoCache.HasValue
+                || !this.LastPowerLineOnline.HasValue || this.LastPowerLineOnline.Value != online)
+                GetAdapterInfo();
+
+            return BiosData.PowerPolicy.Evaluate(GetSystemData(), this.AdapterInfoCache);
         }
 
         // Retrieves the "born-on" date
@@ -171,9 +200,10 @@ namespace OmenMon.Hardware.Platform {
             return (BiosData.GpuPowerData) this.GpuPower;
         }
 
-        // Sets the GPU power (Custom TGP & PPAB)
+        // Sets the GPU power (Custom TGP & PPAB) and keeps the local cache in sync
         public void SetGpuPower(BiosData.GpuPowerData value) {
             Hw.BiosSetStruct(Hw.Bios.SetGpuPower, value);
+            this.GpuPower = value;
         }
 
         // Queries the Processing Power AI Boost state

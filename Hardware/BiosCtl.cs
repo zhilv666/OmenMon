@@ -28,6 +28,7 @@ namespace OmenMon.Hardware.Bios {
         // Capability Query
 
         public BiosData.AdapterStatus GetAdapter();
+        public BiosData.AdapterInfo GetAdapterInfo();
         public string GetBornDate();
         public BiosData.KbdType GetKbdType();
         public BiosData.SystemData GetSystem();
@@ -146,10 +147,14 @@ namespace OmenMon.Hardware.Bios {
 #region Capability Query Methods
         // Retrieves the smart power adapter status
         public AdapterStatus GetAdapter() {
+            return GetAdapterInfo().Status;
+        }
+
+        // Retrieves smart power adapter status and power rating details
+        public AdapterInfo GetAdapterInfo() {
             byte[] outData;
             Check(Send(Cmd.Legacy, 0x0F, new byte[4] {0x00, 0x00, 0x00, 0x00}, 4, out outData));
-            // See: AdapterStatus (enum)
-            return (AdapterStatus) (byte) outData[0];
+            return new AdapterInfo(outData);
         }
 
         // Retrieves the "Born-on Date" (BOD)

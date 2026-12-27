@@ -450,19 +450,21 @@ namespace OmenMon.Hardware.Bios {
             Unset7     = 0x80   // Bit #7: Observed 0: Unset
         }
 
-        // System support flags
+        // System support flags (SystemDesignData[4])
         // Observed: 0x01
         [Flags]
         public enum SysSupportFlags : byte {
             SwFanCtl          = 0x01,  // Bit #0: Software fan control supported
             ExtremeMode       = 0x02,  // Bit #1: Extreme Mode supported
-            ExtremeModeUnlock = 0x04   // Bit #2: Extreme Mode unlocked
+            ExtremeModeUnlock = 0x04,  // Bit #2: Extreme Mode unlocked
+            DesktopBiosControl = 0x08, // Bit #3: Desktop BIOS control supported
+            TwoBytePl4        = 0x10   // Bit #4: Two-byte CPU PL4 supported
         }
 
-        // System status flags
-        // Observed: 0x00E6 = 0b0000000011100110
-        //        >= 0x0118 = 0b0000000100011000 - PPAB check
-        //        >= 0x00C8 = 0b0000000011001000 - BIOS Performance Mode check
+        // System status flags / shipping adapter power rating raw bit view
+        // Note: OMEN Gaming Hub interprets bytes [0..1] as the 16-bit
+        // ShippingAdapterPowerRating in watts (e.g. 0x0096 = 150W,
+        // 0x00C8 = 200W, 0x0118 = 280W).
         [Flags]
         public enum SysStatusFlags : ushort {
             Unset0        = 0x0001,  // Bit #0: Observed 0: Unset
@@ -483,13 +485,30 @@ namespace OmenMon.Hardware.Bios {
             UnsetF        = 0x8000   // Bit #F: Observed 0: Unset
         }
 
+        // Smart power adapter details returned by Cmd.Legacy / 0x0F
+        public struct AdapterInfo {
+            public AdapterStatus Status;
+            public bool SupportBarrel;
+            public ushort UsbcDesignRating;   // USB-C design power rating [W]
+            public ushort CurrentPowerRating; // Current adapter rating [W], 0 when unreported (0xFF)
+
+            public AdapterInfo(byte[] data) {
+                Status = data != null && data.Length > 0 ? (AdapterStatus) data[0] : AdapterStatus.Error;
+                SupportBarrel = data != null && data.Length > 1 && (data[1] & 0x80) != 0;
+                UsbcDesignRating = data != null && data.Length > 2 ? (ushort) (data[2] * 5) : (ushort) 0;
+                CurrentPowerRating = data != null && data.Length > 3 && data[3] != 0xFF
+                    ? (ushort) (data[3] * 5)
+                    : (ushort) 0;
+            }
+        }
+
         // System design data structure
         // Consistent with how the data is stored by the BIOS
         // Observed: E6 00 35 01 01 D7 00 0C 00 ..
         [StructLayout(LayoutKind.Sequential, Pack = 1, Size = 128)]
         public struct SystemData {
 
-            // Bytes #0 & #1: Status flags
+            // Bytes #0 & #1: Shipping adapter power rating [W] (and legacy StatusFlags view)
             public SysStatusFlags StatusFlags;
 
             // Byte #2: Unknown
@@ -520,6 +539,24 @@ namespace OmenMon.Hardware.Bios {
             [MarshalAs(UnmanagedType.ByValArray, SizeConst = 119)]
             public byte[] RawBlock;
 
+            // Shipping adapter power rating in watts (data[0] | (data[1] << 8))
+            public ushort AdapterPowerRating => (ushort) StatusFlags;
+
+            // OGH checks >= 200W before allowing BIOS Performance mode
+            public bool IsBiosPerformanceModeSupported => AdapterPowerRating >= 200;
+
+            // V1 thermal policy exposes BIOS performance/custom curve controls
+            public bool IsBiosPerformanceControlSupported => ThermalPolicy == ThermalPolicyVersion.V1;
+
+            // Bit 0 of SystemDesignData[4] indicates software fan curve support
+            public bool IsSwFanControlSupported => (SupportFlags & SysSupportFlags.SwFanCtl) != 0;
+
+            // OGH enables cTGP/PPAB by default only for >= 280W systems
+            public bool IsTgpPpabSupported => AdapterPowerRating >= 280;
+
+            // Bit 4 of SystemDesignData[4] indicates two-byte PL4 format
+            public bool IsTwoBytePl4Supported => (SupportFlags & SysSupportFlags.TwoBytePl4) != 0;
+
             // Initializes the system design data structure from a data array
             public SystemData(byte[] data) {
                 StatusFlags = (SysStatusFlags) (ushort) (data[1] << 8 | data[0]);
@@ -537,6 +574,100 @@ namespace OmenMon.Hardware.Bios {
                 Array.Copy(data, 9, RawBlock, 0, data.Length < 128 ? data.Length - 9 : 119);
             }
 
+        }
+
+        // Hardware capability and adapter power gating policy aligned with OGH
+        public readonly struct PowerPolicy {
+            public readonly ushort DesignPowerRating;
+            public readonly ushort LivePowerRating;
+            public readonly ushort EffectivePowerRating;
+            public readonly AdapterStatus AdapterStatus;
+            public readonly ThermalPolicyVersion ThermalPolicy;
+            public readonly bool IsSwFanControlSupported;
+            public readonly bool IsAdapterSufficient;
+            public readonly bool IsPerformanceModeAllowed;
+            public readonly bool IsGpuPowerControlAllowed;
+
+            public static PowerPolicy Unconstrained => new PowerPolicy(
+                0, 0, 0, AdapterStatus.MeetsRequirement, ThermalPolicyVersion.V0,
+                false, true, true, true);
+
+            public PowerPolicy(
+                ushort designPowerRating,
+                ushort livePowerRating,
+                ushort effectivePowerRating,
+                AdapterStatus adapterStatus,
+                ThermalPolicyVersion thermalPolicy,
+                bool isSwFanControlSupported,
+                bool isAdapterSufficient,
+                bool isPerformanceModeAllowed,
+                bool isGpuPowerControlAllowed) {
+
+                DesignPowerRating = designPowerRating;
+                LivePowerRating = livePowerRating;
+                EffectivePowerRating = effectivePowerRating;
+                AdapterStatus = adapterStatus;
+                ThermalPolicy = thermalPolicy;
+                IsSwFanControlSupported = isSwFanControlSupported;
+                IsAdapterSufficient = isAdapterSufficient;
+                IsPerformanceModeAllowed = isPerformanceModeAllowed;
+                IsGpuPowerControlAllowed = isGpuPowerControlAllowed;
+            }
+
+            public static PowerPolicy Evaluate(
+                SystemData system,
+                AdapterInfo? adapter = null,
+                bool allowLowWattageGpuPowerOverride = false) {
+
+                ushort designWatts = system.AdapterPowerRating;
+                AdapterStatus status = AdapterStatus.NotSupported;
+                bool adapterSufficient = true;
+                ushort liveWatts = 0;
+
+                if(adapter.HasValue) {
+                    status = adapter.Value.Status;
+                    adapterSufficient = status != AdapterStatus.BelowRequirement
+                        && status != AdapterStatus.BatteryPower
+                        && status != AdapterStatus.NotFunctioning;
+                    liveWatts = adapter.Value.CurrentPowerRating > 0
+                        ? adapter.Value.CurrentPowerRating
+                        : (status == AdapterStatus.MeetsRequirement ? designWatts : (ushort) 0);
+                }
+
+                // Take the tighter bound when both design and live wattage are known.
+                ushort effectiveWatts = (designWatts > 0 && liveWatts > 0)
+                    ? Math.Min(designWatts, liveWatts)
+                    : (designWatts > 0 ? designWatts : liveWatts);
+
+                // Unknown wattage (0) stays permissive when the adapter itself is healthy.
+                bool allowPerformance = adapterSufficient && (effectiveWatts == 0 || effectiveWatts >= 200);
+                bool allowGpuPower = adapterSufficient && (effectiveWatts == 0 || effectiveWatts >= 280 || allowLowWattageGpuPowerOverride);
+
+                return new PowerPolicy(
+                    designWatts,
+                    liveWatts,
+                    effectiveWatts,
+                    status,
+                    system.ThermalPolicy,
+                    system.IsSwFanControlSupported,
+                    adapterSufficient,
+                    allowPerformance,
+                    allowGpuPower);
+            }
+
+            public FanMode ResolveFanMode(FanMode requested) {
+                if(IsPerformanceModeAllowed)
+                    return requested;
+
+                switch(requested) {
+                    case FanMode.Performance: // Also covers L7 (49)
+                        return FanMode.Default;
+                    case FanMode.LegacyPerformance:
+                        return FanMode.LegacyDefault;
+                    default:
+                        return requested;
+                }
+            }
         }
 #endregion
 
